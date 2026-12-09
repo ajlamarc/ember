@@ -8,6 +8,8 @@ public final class DisplayController {
     private var isEnabled: Bool = false
     private var wakeObserver: NSObjectProtocol?
     private var callbackRegistered = false
+    private var refreshWindows: [CGDirectDisplayID: NSWindow] = [:]
+    private var refreshToggle = false
 
     public init() {
         registerSystemObservers()
@@ -15,6 +17,7 @@ public final class DisplayController {
 
     public func teardown() {
         restore()
+        closeRefreshWindows()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -48,17 +51,86 @@ public final class DisplayController {
                 &blue
             )
         }
+
+        flushDisplayCompositors()
     }
 
     public func restore() {
         isEnabled = false
         lastApplied = nil
         CGDisplayRestoreColorSyncSettings()
+        flushDisplayCompositors()
     }
 
     public func reapplyIfActive() {
         guard isEnabled, let lastApplied else { return }
         apply(kelvin: lastApplied.kelvin, pureRed: lastApplied.pureRed, brightness: lastApplied.brightness)
+    }
+
+    /// Forces WindowServer to composite a frame on every connected screen so
+    /// newly applied gamma LUTs take effect immediately on idle secondary monitors.
+    private func flushDisplayCompositors() {
+        refreshToggle.toggle()
+        let activeScreens = NSScreen.screens
+        var seenIDs = Set<CGDirectDisplayID>()
+
+        for screen in activeScreens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                continue
+            }
+            let displayID = CGDirectDisplayID(number.uint32Value)
+            seenIDs.insert(displayID)
+
+            let window = refreshWindows[displayID] ?? makeRefreshWindow(for: screen)
+            refreshWindows[displayID] = window
+
+            let origin = NSPoint(x: screen.frame.minX, y: screen.frame.minY)
+            if window.frame.origin != origin {
+                window.setFrameOrigin(origin)
+            }
+
+            window.contentView?.layer?.backgroundColor = NSColor(
+                white: 0,
+                alpha: refreshToggle ? 0.004 : 0.008
+            ).cgColor
+            window.orderFrontRegardless()
+        }
+
+        // Clean up windows for disconnected displays
+        for (displayID, window) in refreshWindows where !seenIDs.contains(displayID) {
+            window.orderOut(nil)
+            refreshWindows.removeValue(forKey: displayID)
+        }
+    }
+
+    private func makeRefreshWindow(for screen: NSScreen) -> NSWindow {
+        let rect = NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 1, height: 1)
+        let window = NSWindow(
+            contentRect: rect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.canHide = false
+        window.isReleasedWhenClosed = false
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        view.wantsLayer = true
+        window.contentView = view
+        return window
+    }
+
+    private func closeRefreshWindows() {
+        for window in refreshWindows.values {
+            window.orderOut(nil)
+        }
+        refreshWindows.removeAll()
     }
 
     private func activeDisplayIDs() -> [CGDirectDisplayID] {
