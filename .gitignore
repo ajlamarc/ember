@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+Ember.app/
+Ember.dmg
+Ember.zip
+SHA256SUMS.txt
+*.xcodeproj
+.DS_Store
