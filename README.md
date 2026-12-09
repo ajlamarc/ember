@@ -1,8 +1,30 @@
-# Ember
+<div align="center">
+  <img src="assets/ember-icon.png" alt="Ember Logo" width="120" height="120" />
+  <h1>Ember</h1>
+  <p><strong>Circadian display protection for macOS — deep Kelvin control, Pure Red mode, zero-PWM software dimming, and offline solar scheduling.</strong></p>
 
-A minimal, native macOS menu-bar app for circadian display protection — combining **deep Kelvin color temperature control**, **Pure Red mode**, **zero-PWM software dimming**, and **automatic solar scheduling**.
+  <p>
+    <a href="https://github.com/ajlamarc/ember/releases/latest"><img src="https://img.shields.io/github/v/release/ajlamarc/ember?color=ff6b1a&label=Download&style=flat-square" alt="Latest Release" /></a>
+    <img src="https://img.shields.io/badge/macOS-14.0%2B-1a1110?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%2B%20Intel-1a1110?style=flat-square" alt="Universal Binary" />
+    <img src="https://img.shields.io/badge/Swift-6-f05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6" />
+  </p>
 
-Inspired by Dr. Jack Kruse's circadian / quantum biology protocols, Iris, and Tap Zap.
+  <p>
+    <a href="#installation">Install</a> ·
+    <a href="#why-ember-vs-macos-night-shift">Why Ember?</a> ·
+    <a href="#automatic-solar-schedule--presets">Solar Schedule</a> ·
+    <a href="#setup-for-zero-pwm-dimming">Zero-PWM Setup</a>
+  </p>
+
+  <br />
+
+  <img src="assets/ember-demo.gif" alt="Ember cycling through Day (3400K), Evening (1900K), Night (1200K), and Pure Red modes" width="760" />
+</div>
+
+<br />
+
+Inspired by Dr. Jack Kruse's circadian / quantum biology protocols, Iris, and Tap Zap — built natively in Swift with zero external dependencies, offline solar calculations, and instant multi-monitor support.
 
 ---
 
