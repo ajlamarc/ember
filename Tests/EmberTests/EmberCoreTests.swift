@@ -106,3 +106,60 @@ struct SolarScheduleTests {
         #expect(CircadianSchedule.preset(for: sunset.addingTimeInterval(3 * 3600), solarTimes: solar) == .pureRed)
     }
 }
+
+@Suite("Display Controller Recovery Tests")
+struct DisplayControllerRecoveryTests {
+    @Test("Forced refresh produces distinct LUTs to bypass WindowServer table caching")
+    func forcedRefreshProducesDistinctTables() {
+        let base = DisplayController.gammaTables(
+            kelvin: 2700,
+            pureRed: false,
+            brightness: 0.85,
+            forceRefresh: false,
+            nudgeToggle: false
+        )
+        let nudgedA = DisplayController.gammaTables(
+            kelvin: 2700,
+            pureRed: false,
+            brightness: 0.85,
+            forceRefresh: true,
+            nudgeToggle: true
+        )
+        let nudgedB = DisplayController.gammaTables(
+            kelvin: 2700,
+            pureRed: false,
+            brightness: 0.85,
+            forceRefresh: true,
+            nudgeToggle: false
+        )
+
+        #expect(nudgedA.red != base.red)
+        #expect(nudgedB.red != base.red)
+        #expect(nudgedA.red != nudgedB.red)
+        #expect(abs(nudgedA.red.last! - base.red.last!) < 0.001)
+        #expect(abs(nudgedB.red.last! - base.red.last!) < 0.001)
+        #expect(nudgedA.red.last! >= 0.0)
+        #expect(nudgedB.red.last! >= 0.0)
+    }
+
+    @Test("Reconfiguration callback ignores beginConfigurationFlag and handles post-change flags")
+    func reconfigurationFlagFiltering() {
+        #expect(!DisplayController.shouldHandleReconfiguration(flags: .beginConfigurationFlag))
+        #expect(!DisplayController.shouldHandleReconfiguration(flags: [.beginConfigurationFlag, .addFlag]))
+        #expect(DisplayController.shouldHandleReconfiguration(flags: .addFlag))
+        #expect(DisplayController.shouldHandleReconfiguration(flags: .removeFlag))
+        #expect(DisplayController.shouldHandleReconfiguration(flags: .setModeFlag))
+    }
+
+    @Test("System display event triggers onSystemDisplayEvent callback")
+    @MainActor
+    func systemEventInvokesCallback() {
+        let controller = DisplayController(autoStartObserving: false, reapplyDelaysMilliseconds: [])
+        var eventCount = 0
+        controller.onSystemDisplayEvent = {
+            eventCount += 1
+        }
+        controller.handleSystemDisplayEvent()
+        #expect(eventCount == 1)
+    }
+}

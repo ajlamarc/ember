@@ -4,67 +4,188 @@ import Foundation
 
 @MainActor
 public final class DisplayController {
+    /// Cumulative retry cadence after wake/unlock/monitor changes: 0.2s, 1.0s, 2.5s, 5.0s.
+    /// External displays and ColorSync often take 1–3+ seconds to finish link training and ICC loading.
+    public static let defaultReapplyDelaysMilliseconds: [Int] = [200, 800, 1500, 2500]
+
+    private static let screenUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
+
+    /// Optional hook invoked on wake, unlock, or display configuration changes before reapplying LUTs,
+    /// allowing callers (e.g., circadian schedulers) to refresh target settings for the current time.
+    public var onSystemDisplayEvent: (@MainActor () -> Void)?
+
     private var lastApplied: (kelvin: Double, pureRed: Bool, brightness: Double)?
     private var isEnabled: Bool = false
-    private var wakeObserver: NSObjectProtocol?
+    private var isObserving = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var defaultCenterObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var callbackRegistered = false
+    private var reapplyTask: Task<Void, Never>?
     private var refreshWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var refreshToggle = false
+    private var lutNudgeToggle = false
+    private let reapplyDelaysMilliseconds: [Int]
 
-    public init() {
+    public init(
+        autoStartObserving: Bool = true,
+        reapplyDelaysMilliseconds: [Int] = DisplayController.defaultReapplyDelaysMilliseconds
+    ) {
+        self.reapplyDelaysMilliseconds = reapplyDelaysMilliseconds
+        if autoStartObserving {
+            startObserving()
+        }
+    }
+
+    public func startObserving() {
+        guard !isObserving else { return }
+        isObserving = true
         registerSystemObservers()
     }
 
     public func teardown() {
+        reapplyTask?.cancel()
+        reapplyTask = nil
         restore()
         closeRefreshWindows()
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
+
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        workspaceObservers.removeAll()
+
+        for observer in defaultCenterObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        defaultCenterObservers.removeAll()
+
+        for observer in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        distributedObservers.removeAll()
+
         if callbackRegistered {
-            CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque())
+            CGDisplayRemoveReconfigurationCallback(
+                displayReconfigurationCallback,
+                Unmanaged.passUnretained(self).toOpaque()
+            )
             callbackRegistered = false
         }
+        isObserving = false
     }
 
-    public func apply(kelvin: Double, pureRed: Bool, brightness: Double) {
-        isEnabled = true
-        lastApplied = (kelvin, pureRed, brightness)
-
-        let tables = ColorTemperature.gammaTables(
+    /// Returns gamma LUT tables with an optional imperceptible red-channel delta to
+    /// prevent WindowServer from short-circuiting identical-table calls after hardware resets.
+    internal nonisolated static func gammaTables(
+        kelvin: Double,
+        pureRed: Bool,
+        brightness: Double,
+        forceRefresh: Bool,
+        nudgeToggle: Bool
+    ) -> (red: [Float], green: [Float], blue: [Float]) {
+        var tables = ColorTemperature.gammaTables(
             kelvin: kelvin,
             pureRed: pureRed,
             brightness: brightness
+        )
+        if forceRefresh, !tables.red.isEmpty {
+            let delta: Float = nudgeToggle ? 0.0001 : 0.0002
+            tables.red[tables.red.count - 1] = max(0.0, tables.red[tables.red.count - 1] - delta)
+        }
+        return tables
+    }
+
+    internal nonisolated static func shouldHandleReconfiguration(flags: CGDisplayChangeSummaryFlags) -> Bool {
+        !flags.contains(.beginConfigurationFlag)
+    }
+
+    @discardableResult
+    public func apply(kelvin: Double, pureRed: Bool, brightness: Double, forceRefresh: Bool = false) -> Bool {
+        isEnabled = true
+        lastApplied = (kelvin, pureRed, brightness)
+
+        if forceRefresh {
+            lutNudgeToggle.toggle()
+        }
+
+        let tables = Self.gammaTables(
+            kelvin: kelvin,
+            pureRed: pureRed,
+            brightness: brightness,
+            forceRefresh: forceRefresh,
+            nudgeToggle: lutNudgeToggle
         )
 
         var red = tables.red
         var green = tables.green
         var blue = tables.blue
 
+        var allSucceeded = true
         for displayID in activeDisplayIDs() {
-            CGSetDisplayTransferByTable(
+            let status = CGSetDisplayTransferByTable(
                 displayID,
                 UInt32(red.count),
                 &red,
                 &green,
                 &blue
             )
+            if status != .success {
+                allSucceeded = false
+            }
         }
 
         flushDisplayCompositors()
+        return allSucceeded
     }
 
     public func restore() {
+        reapplyTask?.cancel()
+        reapplyTask = nil
         isEnabled = false
         lastApplied = nil
         CGDisplayRestoreColorSyncSettings()
         flushDisplayCompositors()
     }
 
-    public func reapplyIfActive() {
-        guard isEnabled, let lastApplied else { return }
-        apply(kelvin: lastApplied.kelvin, pureRed: lastApplied.pureRed, brightness: lastApplied.brightness)
+    @discardableResult
+    public func reapplyIfActive(forceRefresh: Bool = true) -> Bool {
+        guard isEnabled, let lastApplied else { return true }
+        return apply(
+            kelvin: lastApplied.kelvin,
+            pureRed: lastApplied.pureRed,
+            brightness: lastApplied.brightness,
+            forceRefresh: forceRefresh
+        )
+    }
+
+    /// Handles a system wake, unlock, or display reconfiguration event by notifying
+    /// listeners and scheduling a coalesced multi-stage LUT reapply sequence.
+    public func handleSystemDisplayEvent() {
+        onSystemDisplayEvent?()
+        scheduleReapplySequence()
+    }
+
+    private func scheduleReapplySequence() {
+        reapplyTask?.cancel()
+        guard isEnabled else {
+            reapplyTask = nil
+            return
+        }
+
+        let delays = reapplyDelaysMilliseconds
+        reapplyTask = Task { @MainActor [weak self] in
+            for delayMs in delays {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self else { return }
+                let succeeded = self.reapplyIfActive(forceRefresh: true)
+                if !succeeded && delayMs == delays.last {
+                    // One extra fallback retry if a display was still transitioning at the final stage.
+                    try? await Task.sleep(for: .milliseconds(2000))
+                    guard !Task.isCancelled else { return }
+                    _ = self.reapplyIfActive(forceRefresh: true)
+                }
+            }
+        }
     }
 
     /// Forces WindowServer to composite a frame on every connected screen so
@@ -146,16 +267,45 @@ public final class DisplayController {
     }
 
     private func registerSystemObservers() {
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
+        let workspaceNotifications: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in workspaceNotifications {
+            let observer = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemDisplayEvent()
+                }
+            }
+            workspaceObservers.append(observer)
+        }
+
+        let screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
-                self?.reapplyIfActive()
+                self?.handleSystemDisplayEvent()
             }
         }
+        defaultCenterObservers.append(screenParamsObserver)
+
+        let screenUnlockedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.screenUnlockedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemDisplayEvent()
+            }
+        }
+        distributedObservers.append(screenUnlockedObserver)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         if CGDisplayRegisterReconfigurationCallback(displayReconfigurationCallback, userInfo) == .success {
@@ -169,10 +319,10 @@ private func displayReconfigurationCallback(
     _ flags: CGDisplayChangeSummaryFlags,
     _ userInfo: UnsafeMutableRawPointer?
 ) {
-    guard let userInfo else { return }
+    // Ignore pre-reconfiguration notifications; act only once the display configuration has settled.
+    guard DisplayController.shouldHandleReconfiguration(flags: flags), let userInfo else { return }
     let controller = Unmanaged<DisplayController>.fromOpaque(userInfo).takeUnretainedValue()
     Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(300))
-        controller.reapplyIfActive()
+        controller.handleSystemDisplayEvent()
     }
 }

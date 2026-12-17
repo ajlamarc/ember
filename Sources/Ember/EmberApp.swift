@@ -2,9 +2,22 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
+@MainActor
+final class EmberAppDelegate: NSObject, NSApplicationDelegate {
+    let state = EmberState()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        state.startSystemIntegration()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        state.shutdown()
+    }
+}
+
 @main
 struct EmberApp: App {
-    @State private var state = EmberState()
+    @NSApplicationDelegateAdaptor(EmberAppDelegate.self) private var appDelegate
 
     init() {
         // Ensure ColorSync settings are restored if terminated via signal.
@@ -20,9 +33,9 @@ struct EmberApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(state: state)
+            MenuBarView(state: appDelegate.state)
         } label: {
-            Image(systemName: state.isEnabled ? "flame.fill" : "flame")
+            Image(systemName: appDelegate.state.isEnabled ? "flame.fill" : "flame")
                 .symbolRenderingMode(.hierarchical)
         }
         .menuBarExtraStyle(.window)

@@ -20,10 +20,11 @@ final class EmberState {
     }
 
     private let defaults = UserDefaults.standard
-    private let displayController = DisplayController()
+    private let displayController = DisplayController(autoStartObserving: false)
     private let locationProvider = LocationProvider()
     private var scheduleTimer: Timer?
-    private var terminateObserver: NSObjectProtocol?
+    private var activityToken: NSObjectProtocol?
+    private var hasStartedSystemIntegration = false
 
     var isEnabled: Bool {
         didSet {
@@ -133,21 +134,30 @@ final class EmberState {
         }
         locationProvider.requestLocation()
 
-        terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.shutdown()
-            }
+        displayController.onSystemDisplayEvent = { [weak self] in
+            guard let self else { return }
+            self.refreshSolarSchedule(for: Date(), forceRefresh: true)
         }
+    }
+
+    /// Registers display/power observers, disables App Nap timer throttling, applies the
+    /// initial color filter, and starts the schedule timer once NSApplication has finished launching.
+    func startSystemIntegration() {
+        guard !hasStartedSystemIntegration else { return }
+        hasStartedSystemIntegration = true
+
+        displayController.startObserving()
+
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Maintain display color temperature LUT across wake and display changes"
+        )
 
         if isEnabled {
             if autoSchedule {
-                applyScheduledPreset(for: now)
+                applyScheduledPreset(for: Date(), forceRefresh: true)
             } else {
-                applyCurrentSettings()
+                applyCurrentSettings(forceRefresh: true)
             }
         }
 
@@ -208,7 +218,12 @@ final class EmberState {
     func shutdown() {
         scheduleTimer?.invalidate()
         scheduleTimer = nil
+        if let activityToken {
+            ProcessInfo.processInfo.endActivity(activityToken)
+            self.activityToken = nil
+        }
         displayController.teardown()
+        hasStartedSystemIntegration = false
     }
 
     private func startScheduleTimer() {
@@ -221,14 +236,14 @@ final class EmberState {
 
     private func onTimerTick() {
         let now = Date()
-        refreshSolarSchedule(for: now)
+        refreshSolarSchedule(for: now, forceRefresh: true)
         if isEnabled && !autoSchedule {
             // Re-assert LUT in case macOS silently reset display gamma.
-            displayController.reapplyIfActive()
+            displayController.reapplyIfActive(forceRefresh: true)
         }
     }
 
-    private func refreshSolarSchedule(for date: Date) {
+    private func refreshSolarSchedule(for date: Date, forceRefresh: Bool = false) {
         let times = SolarCalculator.solarTimes(for: date, latitude: latitude, longitude: longitude)
         let tomorrow = date.addingTimeInterval(86400)
         let tomorrowTimes = SolarCalculator.solarTimes(for: tomorrow, latitude: latitude, longitude: longitude)
@@ -240,24 +255,29 @@ final class EmberState {
         )
 
         if isEnabled && autoSchedule {
-            applyScheduledPreset(for: date)
+            applyScheduledPreset(for: date, forceRefresh: forceRefresh)
         }
     }
 
-    private func applyScheduledPreset(for date: Date) {
+    private func applyScheduledPreset(for date: Date, forceRefresh: Bool = false) {
         let preset = CircadianSchedule.preset(for: date, solarTimes: solarTimes)
         selectedPreset = preset
         kelvin = preset.kelvin
         pureRed = preset.isPureRed
         brightness = preset.brightness
-        applyCurrentSettings()
+        applyCurrentSettings(forceRefresh: forceRefresh)
     }
 
-    private func applyCurrentSettings() {
+    private func applyCurrentSettings(forceRefresh: Bool = false) {
         guard isEnabled else {
             displayController.restore()
             return
         }
-        displayController.apply(kelvin: kelvin, pureRed: pureRed, brightness: brightness)
+        displayController.apply(
+            kelvin: kelvin,
+            pureRed: pureRed,
+            brightness: brightness,
+            forceRefresh: forceRefresh
+        )
     }
 }
