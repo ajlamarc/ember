@@ -25,6 +25,7 @@ public final class DisplayController {
     private var refreshWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var refreshToggle = false
     private var lutNudgeToggle = false
+    private var applyGeneration: UInt64 = 0
     private let reapplyDelaysMilliseconds: [Int]
 
     public init(
@@ -103,6 +104,7 @@ public final class DisplayController {
     public func apply(kelvin: Double, pureRed: Bool, brightness: Double, forceRefresh: Bool = false) -> Bool {
         isEnabled = true
         lastApplied = (kelvin, pureRed, brightness)
+        applyGeneration &+= 1
 
         if forceRefresh {
             lutNudgeToggle.toggle()
@@ -159,9 +161,14 @@ public final class DisplayController {
     }
 
     /// Handles a system wake, unlock, or display reconfiguration event by notifying
-    /// listeners and scheduling a coalesced multi-stage LUT reapply sequence.
+    /// listeners, immediately reapplying the LUT (0ms) to minimize flashes on already-connected
+    /// monitors, and scheduling a coalesced multi-stage retry sequence for slow external displays.
     public func handleSystemDisplayEvent() {
+        let generationBefore = applyGeneration
         onSystemDisplayEvent?()
+        if applyGeneration == generationBefore {
+            _ = reapplyIfActive(forceRefresh: true)
+        }
         scheduleReapplySequence()
     }
 
